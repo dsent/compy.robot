@@ -1,0 +1,368 @@
+-- dance — a TPBot dances to music, driven by radio.
+--
+-- The robot's micro:bit runs tpbot-radio.lua. A second
+-- micro:bit, on the Compy's cable, calls it. This program
+-- finds the robot by itself; robot.txt can hold the robot's
+-- five-letter name to choose one robot out of several.
+--
+-- Space or Enter: the robot dances and the music plays.
+-- Press again: both stop. Ctrl+Q leaves.
+
+local serial = compy.serial
+local gfx = love.graphics
+
+-- One dance step: headlights, a sign on the micro:bit, and a
+-- move. Each step is short: the robot sends no sign of life
+-- while it runs a line, and the link drops after six seconds
+-- of silence. A stop waits for the step under way to end.
+local SETUP = "function step(r, g, b, c, a, d, s) light(r, g, b)"
+    .. " require('microbit.display').printAsync(c)"
+    .. " move(a, d, s) end"
+
+local DANCE = {
+  "step(255, 0, 0, '*', 70, -70, 0.6)",
+  "step(0, 0, 255, '+', -70, 70, 0.6)",
+  "step(0, 255, 0, 'o', 60, 60, 0.4)",
+  "step(255, 255, 0, 'o', -60, -60, 0.4)",
+  "step(255, 0, 255, 'x', 80, -80, 0.25)",
+  "step(0, 255, 255, '+', -80, 80, 0.25)",
+  "step(255, 0, 255, 'x', 80, -80, 0.25)",
+  "step(0, 255, 255, '+', -80, 80, 0.25)",
+  "step(255, 128, 0, '#', 90, 30, 0.7)",
+  "step(128, 0, 255, '#', -90, -30, 0.7)",
+  "step(255, 255, 255, '*', 80, -80, 1)",
+}
+
+local STOP = "require('microbit.display').clear() light(0, 0, 0)"
+
+-- The names of the robots that are listening come back on
+-- lines of their own; the echo of this line has a quote
+-- after FOUND, so it never reads as one.
+local SCAN = "for k, v in pairs(require('microbit.radio').scan())"
+    .. " do print('FOUND ' .. k .. ' ' .. tostring(v)) end"
+
+-- ---------------------------------------------------------
+-- Music: a loop of our own, made once at the start
+
+local RATE = 22050
+local BPM = 132
+local EIGHTH = 60 / BPM / 2
+
+local function hz(semitones)
+  return 440 * 2 ^ (semitones / 12)
+end
+
+-- semitones from A4; false is a rest
+local C5, D5, E5, F5, G5, A5, B5 = 3, 5, 7, 8, 10, 12, 14
+local C6, D6 = 15, 17
+local LEAD = {
+  G5, E5, G5, C6, G5, E5, D5, E5,
+  A5, false, C6, A5, E5, false, A5, G5,
+  F5, A5, C6, A5, F5, A5, G5, F5,
+  G5, false, B5, D6, B5, G5, D5, false,
+}
+-- one root a bar, C Am F G, two octaves below
+local BASS = { C5 - 24, A5 - 36, F5 - 24, G5 - 24 }
+
+local function makeMusic()
+  local steps = #LEAD
+  local per = math.floor(EIGHTH * RATE)
+  local total = per * steps
+  local sd = love.sound.newSoundData(total, RATE, 16, 1)
+  local seed = 1
+  local function noise()
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return seed / 1073741824 - 1
+  end
+  for i = 0, total - 1 do
+    local step = math.floor(i / per)
+    local t = (i % per) / RATE
+    local v = 0
+    -- lead: a square wave that fades over its eighth
+    local note = LEAD[step + 1]
+    if note then
+      local f = hz(note)
+      local phase = (i / RATE * f) % 1
+      local env = math.max(0, 1 - t / EIGHTH * 0.8)
+      v = v + (phase < 0.5 and 0.16 or -0.16) * env
+    end
+    -- bass: a triangle bouncing root, octave on the eighths
+    local bar = math.floor(step / 8)
+    local b = BASS[bar + 1] + (step % 2 == 1 and 12 or 0)
+    local bp = (i / RATE * hz(b)) % 1
+    local tri = bp < 0.5 and (4 * bp - 1) or (3 - 4 * bp)
+    v = v + tri * 0.22 * math.max(0, 1 - t / EIGHTH * 0.5)
+    -- drums: kick on 1 and 3, snare on 2 and 4, hats between
+    local beat = step % 8
+    if beat == 0 or beat == 4 then
+      local kf = 120 * math.exp(-t * 20) + 45
+      v = v + math.sin(2 * math.pi * kf * t) * 0.5
+          * math.exp(-t * 12)
+    elseif beat == 2 or beat == 6 then
+      v = v + noise() * 0.3 * math.exp(-t * 18)
+    else
+      v = v + noise() * 0.08 * math.exp(-t * 60)
+    end
+    sd:setSample(i, math.max(-1, math.min(1, v)))
+  end
+  local src = love.audio.newSource(sd, "static")
+  src:setLooping(true)
+  return src
+end
+
+local music = makeMusic()
+
+-- ---------------------------------------------------------
+-- The link: the cable micro:bit's prompt, a scan, a call
+
+local pinned
+do
+  local text = readfile("robot.txt", true)
+  local name = text and text:match("^%s*(%l%l%l%l%l)%s*$")
+  pinned = name
+end
+
+local state = "cable"   -- cable, hello, scan, call, linked
+local heard = ""        -- what the board said since we last sent
+local waited = 0        -- seconds in this state
+local robot             -- the name of the robot we call
+local idle = false      -- the robot's prompt is there
+local lost = false      -- the link is being called back
+local dancing = false
+local stopOwed = false  -- the lights go off at the next prompt
+local setupOwed = false -- the robot needs step() defined
+local nextStep = 1
+local note = ""         -- a word for the screen
+local softTried = false
+
+local function send(line)
+  heard = ""
+  serial.send(line)
+end
+
+local function enter(s)
+  state, waited = s, 0
+end
+
+local function prompted()
+  return heard:sub(-2) == "> " and heard:sub(-3) ~= ">> "
+end
+
+local function startOver()
+  idle, lost, softTried = false, false, false
+  enter("cable")
+end
+
+function serial.onBytes(bytes)
+  heard = (heard .. bytes):sub(-4000)
+end
+
+function serial.onDisconnect()
+  startOver()
+end
+
+local function update(dt)
+  waited = waited + dt
+  if state == "cable" then
+    if serial.isConnected() then
+      note = ""
+      -- Ctrl+D ends a link left open by an earlier run,
+      -- Ctrl+C a listen() or a half-typed line
+      send("\4\3\r")
+      enter("hello")
+    end
+  elseif state == "hello" then
+    if prompted() then
+      send(SCAN .. "\r")
+      enter("scan")
+    elseif 3 < waited and not softTried then
+      softTried = true
+      serial.reset()
+      heard = ""
+      waited = 0
+    elseif 20 < waited then
+      note = "The micro:bit on the cable does not answer."
+      startOver()
+    end
+  elseif state == "scan" then
+    if prompted() then
+      local found
+      for name, free in heard:gmatch("FOUND (%l+) (%a+)") do
+        if free == "true" and (not pinned or name == pinned) then
+          found = found or name
+        end
+      end
+      if found then
+        robot = found
+        send("connect('" .. robot .. "')\r")
+        enter("call")
+      else
+        note = pinned and ("Robot " .. pinned .. " not found.")
+            or "No robot found."
+        note = note .. " Switch it on; looking again."
+        send(SCAN .. "\r")
+        enter("scan")
+      end
+    elseif 20 < waited then
+      startOver()
+    end
+  elseif state == "call" then
+    if heard:find(robot .. " connected.", 1, true) then
+      note = ""
+      setupOwed, idle = true, false
+      enter("linked")
+    elseif heard:find("Connection timed out.", 1, true)
+        or 15 < waited then
+      enter("hello")
+      send("\3\r")
+    end
+  elseif state == "linked" then
+    if heard:find(" disconnected.", 1, true) then
+      startOver()
+      return
+    end
+    if heard:find(" lost; calling again", 1, true) then
+      lost, idle = true, false
+      heard = ""
+    end
+    if heard:find(robot .. " connected.", 1, true) then
+      -- the robot may have restarted: it needs step() again
+      lost, setupOwed, idle = false, true, false
+      heard = heard:gsub(".*connected%.", "")
+    end
+    local err = heard:match("Runtime error: ([^\r\n]*)")
+        or heard:match("Compile error: ([^\r\n]*)")
+    if err then
+      note = err
+    end
+    if heard:sub(-3) == ">> " then
+      send("\3")
+      return
+    end
+    if prompted() then
+      idle = true
+      waited = 0
+    end
+    if not idle then
+      -- a prompt that went missing: a blank line asks again
+      if 8 < waited and not lost then
+        send("\r")
+        waited = 0
+      end
+      return
+    end
+    local line
+    if setupOwed then
+      line, setupOwed = SETUP, false
+    elseif dancing then
+      line = DANCE[nextStep]
+      nextStep = nextStep % #DANCE + 1
+    elseif stopOwed then
+      line, stopOwed = STOP, false
+    end
+    if line then
+      if not err then
+        note = ""
+      end
+      idle = false
+      waited = 0
+      send(line .. "\r")
+    end
+  end
+end
+
+function love.update(dt)
+  update(dt)
+end
+
+local function toggle()
+  if state ~= "linked" then
+    return
+  end
+  dancing = not dancing
+  if dancing then
+    nextStep = 1
+    music:play()
+  else
+    stopOwed = true
+    music:stop()
+  end
+end
+
+function love.keypressed(key)
+  if key == "space" or key == "return" then
+    toggle()
+  end
+end
+
+compy.before_exit = function()
+  music:stop()
+  if state == "linked" then
+    serial.send(STOP .. "\r")
+  end
+end
+
+-- ---------------------------------------------------------
+-- The screen
+
+local big = gfx.newFont(64)
+local mid = gfx.newFont(28)
+local small = gfx.newFont(20)
+local clock = 0
+
+local STATUS = {
+  cable = "Plug the micro:bit in.",
+  hello = "Waking the micro:bit...",
+  scan = "Looking for the robot...",
+  call = "Calling the robot...",
+}
+
+local function centered(font, text, y)
+  gfx.setFont(font)
+  local w = gfx.getWidth()
+  gfx.printf(text, 0, y, w, "center")
+end
+
+function love.draw()
+  clock = clock + love.timer.getDelta()
+  local w, h = gfx.getDimensions()
+  if dancing then
+    local beat = (clock / (EIGHTH * 2)) % 1
+    local hue = math.floor(clock / (EIGHTH * 2)) % 6
+    local colors = {
+      { 0.6, 0.1, 0.3 }, { 0.1, 0.3, 0.6 }, { 0.1, 0.5, 0.2 },
+      { 0.6, 0.5, 0.1 }, { 0.4, 0.1, 0.6 }, { 0.1, 0.5, 0.5 },
+    }
+    local c = colors[hue + 1]
+    local k = 1 - beat * 0.6
+    gfx.clear(c[1] * k, c[2] * k, c[3] * k)
+    for i = 0, 11 do
+      local x = (i + 0.5) * w / 12
+      local bar = (math.sin(clock * 6 + i * 0.9) * 0.5 + 0.5)
+          * h * 0.25 * k
+      gfx.setColor(1, 1, 1, 0.25)
+      gfx.rectangle("fill", x - 15, h - bar, 30, bar)
+    end
+  else
+    gfx.clear(0.08, 0.08, 0.14)
+  end
+  gfx.setColor(1, 1, 1)
+  centered(big, "Robot Dance", h * 0.12)
+  if state == "linked" then
+    centered(mid, "Robot: " .. robot, h * 0.35)
+    if lost then
+      centered(mid, "The robot is out of reach. Calling it...",
+        h * 0.48)
+    elseif dancing then
+      centered(mid, "Dancing! Space stops.", h * 0.48)
+    else
+      centered(mid, "Press Space to dance.", h * 0.48)
+    end
+  else
+    centered(mid, STATUS[state], h * 0.42)
+  end
+  if note ~= "" then
+    gfx.setColor(1, 0.85, 0.4)
+    centered(small, note, h * 0.62)
+  end
+end
