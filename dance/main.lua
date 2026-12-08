@@ -11,13 +11,14 @@
 local serial = compy.serial
 local gfx = love.graphics
 
--- One dance step: headlights, a sign on the micro:bit, and a
--- move. Each step is short: the robot sends no sign of life
--- while it runs a line, and the link drops after six seconds
--- of silence. A stop waits for the step under way to end.
+-- One dance step: headlights, a sign on the micro:bit, a
+-- move, then the headlights off. Each step is short: the
+-- robot sends no sign of life while it runs a line, and the
+-- link drops after six seconds of silence. A stop waits for
+-- the step under way to end.
 local SETUP = "function step(r, g, b, c, a, d, s) light(r, g, b)"
     .. " require('microbit.display').printAsync(c)"
-    .. " move(a, d, s) end"
+    .. " move(a, d, s) light(0, 0, 0) end"
 
 local DANCE = {
   "step(255, 0, 0, '*', 70, -70, 0.6)",
@@ -47,6 +48,7 @@ local SCAN = "for k, v in pairs(require('microbit.radio').scan())"
 local RATE = 22050
 local BPM = 132
 local EIGHTH = 60 / BPM / 2
+local FADE = RATE * 0.004
 
 local function hz(semitones)
   return 440 * 2 ^ (semitones / 12)
@@ -103,7 +105,10 @@ local function makeMusic()
     else
       v = v + noise() * 0.08 * math.exp(-t * 60)
     end
-    sd:setSample(i, math.max(-1, math.min(1, v)))
+    -- a few milliseconds of fade at each end: no click
+    -- where the loop starts again
+    local fade = math.min(1, i / FADE, (total - 1 - i) / FADE)
+    sd:setSample(i, math.max(-1, math.min(1, v * fade)))
   end
   local src = love.audio.newSource(sd, "static")
   src:setLooping(true)
@@ -115,11 +120,13 @@ local music = makeMusic()
 -- ---------------------------------------------------------
 -- The link: the cable micro:bit's prompt, a scan, a call
 
-local pinned
+local pinned, badPin
 do
   local text = readfile("robot.txt", true)
-  local name = text and text:match("^%s*(%l%l%l%l%l)%s*$")
-  pinned = name
+  if text and text:match("%S") then
+    pinned = text:match("^%s*(%l%l%l%l%l)%s*$")
+    badPin = not pinned
+  end
 end
 
 local state = "cable"   -- cable, hello, scan, call, linked
@@ -135,6 +142,11 @@ local nextStep = 1
 local note = ""         -- a word for the screen
 local softTried = false
 
+-- Markers the boards print: the echo of the line that asks
+-- for one holds it split in two, so only the answer matches
+local READY = "print('REA' .. 'DY')"
+local DONE = " print('SCAN' .. 'DONE')"
+
 local function send(line)
   heard = ""
   serial.send(line)
@@ -144,11 +156,20 @@ local function enter(s)
   state, waited = s, 0
 end
 
+-- The robot's prompt, at the start of a line of its own
 local function prompted()
-  return heard:sub(-2) == "> " and heard:sub(-3) ~= ">> "
+  return heard:sub(-3) == "\n> "
+end
+
+local function halt()
+  if dancing then
+    dancing = false
+    music:stop()
+  end
 end
 
 local function startOver()
+  halt()
   idle, lost, softTried = false, false, false
   enter("cable")
 end
@@ -161,35 +182,51 @@ function serial.onDisconnect()
   startOver()
 end
 
+local function hello()
+  -- Ctrl+D ends a link left open by an earlier run, Ctrl+C
+  -- a listen() or a half-typed line; the marker says when
+  -- the board has dealt with both
+  send("\4\3")
+  serial.send(READY .. "\r")
+  enter("hello")
+end
+
 local function update(dt)
   waited = waited + dt
   if state == "cable" then
-    if serial.isConnected() then
+    if badPin then
+      note = "robot.txt must hold a robot's five-letter name."
+    elseif serial.isConnected() then
       note = ""
-      -- Ctrl+D ends a link left open by an earlier run,
-      -- Ctrl+C a listen() or a half-typed line
-      send("\4\3\r")
-      enter("hello")
+      hello()
     end
   elseif state == "hello" then
-    if prompted() then
-      send(SCAN .. "\r")
+    if heard:find("[\r\n]READY[\r\n]") and prompted() then
+      send(SCAN .. DONE .. "\r")
       enter("scan")
     elseif 3 < waited and not softTried then
+      -- no answer: restart the board, then ask again
       softTried = true
       serial.reset()
       heard = ""
       waited = 0
+    elseif softTried and 8 < waited and waited - dt <= 8 then
+      send("\3")
+      serial.send(READY .. "\r")
     elseif 20 < waited then
       note = "The micro:bit on the cable does not answer."
       startOver()
     end
   elseif state == "scan" then
-    if prompted() then
-      local found
+    if heard:find("SCANDONE", 1, true) and prompted() then
+      local found, taken
       for name, free in heard:gmatch("FOUND (%l+) (%a+)") do
-        if free == "true" and (not pinned or name == pinned) then
-          found = found or name
+        if not pinned or name == pinned then
+          if free == "true" then
+            found = found or name
+          else
+            taken = taken or name
+          end
         end
       end
       if found then
@@ -197,10 +234,15 @@ local function update(dt)
         send("connect('" .. robot .. "')\r")
         enter("call")
       else
-        note = pinned and ("Robot " .. pinned .. " not found.")
-            or "No robot found."
-        note = note .. " Switch it on; looking again."
-        send(SCAN .. "\r")
+        if taken then
+          note = "Robot " .. taken .. " waits for another"
+              .. " micro:bit. Switch the robot off and on."
+        elseif pinned then
+          note = "Robot " .. pinned .. " not found. Switch it on."
+        else
+          note = "No robot found. Switch it on."
+        end
+        send(SCAN .. DONE .. "\r")
         enter("scan")
       end
     elseif 20 < waited then
@@ -209,31 +251,38 @@ local function update(dt)
   elseif state == "call" then
     if heard:find(robot .. " connected.", 1, true) then
       note = ""
-      setupOwed, idle = true, false
+      setupOwed, stopOwed, idle = true, true, false
       enter("linked")
     elseif heard:find("Connection timed out.", 1, true)
         or 15 < waited then
-      enter("hello")
-      send("\3\r")
+      hello()
     end
   elseif state == "linked" then
-    if heard:find(" disconnected.", 1, true) then
+    if heard:find(" disconnected.", 1, true)
+        or heard:find("Lua 5.1 REPL", 1, true) then
+      -- the link is over, or the cable board restarted
       startOver()
       return
     end
+    -- the notices in the order they came: what follows the
+    -- last one is what counts
     if heard:find(" lost; calling again", 1, true) then
       lost, idle = true, false
-      heard = ""
+      halt()
+      heard = heard:gsub(".*calling again, Ctrl%+D stops%.", "")
     end
     if heard:find(robot .. " connected.", 1, true) then
       -- the robot may have restarted: it needs step() again
-      lost, setupOwed, idle = false, true, false
+      lost, setupOwed, stopOwed, idle = false, true, true, false
       heard = heard:gsub(".*connected%.", "")
     end
     local err = heard:match("Runtime error: ([^\r\n]*)")
         or heard:match("Compile error: ([^\r\n]*)")
     if err then
       note = err
+      if err:find("global 'step'", 1, true) then
+        setupOwed = true
+      end
     end
     if heard:sub(-3) == ">> " then
       send("\3")
@@ -276,7 +325,7 @@ function love.update(dt)
 end
 
 local function toggle()
-  if state ~= "linked" then
+  if state ~= "linked" or lost then
     return
   end
   dancing = not dancing
@@ -289,7 +338,10 @@ local function toggle()
   end
 end
 
-function love.keypressed(key)
+function love.keypressed(key, _, isrepeat)
+  if isrepeat then
+    return
+  end
   if key == "space" or key == "return" then
     toggle()
   end
@@ -297,9 +349,6 @@ end
 
 compy.before_exit = function()
   music:stop()
-  if state == "linked" then
-    serial.send(STOP .. "\r")
-  end
 end
 
 -- ---------------------------------------------------------
