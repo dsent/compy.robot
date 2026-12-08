@@ -12,13 +12,14 @@ local serial = compy.serial
 local gfx = love.graphics
 
 -- One dance step: headlights, a sign on the micro:bit, a
--- move, then the headlights off. Each step is short: the
--- robot sends no sign of life while it runs a line, and the
--- link drops after six seconds of silence. A stop waits for
--- the step under way to end.
+-- move, then the headlights off, also when the move fails.
+-- Each step is short: the robot sends no sign of life while
+-- it runs a line, and the link drops after six seconds of
+-- silence. A stop waits for the step under way to end.
 local SETUP = "function step(r, g, b, c, a, d, s) light(r, g, b)"
     .. " require('microbit.display').printAsync(c)"
-    .. " move(a, d, s) light(0, 0, 0) end"
+    .. " local ok, e = pcall(move, a, d, s) light(0, 0, 0)"
+    .. " if not ok then error(e, 0) end end"
 
 local DANCE = {
   "step(255, 0, 0, '*', 70, -70, 0.6)",
@@ -131,6 +132,7 @@ end
 
 local state = "cable"   -- cable, hello, scan, call, linked
 local heard = ""        -- what the board said since we last sent
+local recent = ""       -- what it said since the link was made
 local waited = 0        -- seconds in this state
 local robot             -- the name of the robot we call
 local idle = false      -- the robot's prompt is there
@@ -176,6 +178,7 @@ end
 
 function serial.onBytes(bytes)
   heard = (heard .. bytes):sub(-4000)
+  recent = (recent .. bytes):sub(-200)
 end
 
 function serial.onDisconnect()
@@ -252,6 +255,7 @@ local function update(dt)
     if heard:find(robot .. " connected.", 1, true) then
       note = ""
       setupOwed, stopOwed, idle = true, true, false
+      recent = ""
       enter("linked")
     elseif heard:find("Connection timed out.", 1, true)
         or 15 < waited then
@@ -259,7 +263,7 @@ local function update(dt)
     end
   elseif state == "linked" then
     if heard:find(" disconnected.", 1, true)
-        or heard:find("Lua 5.1 REPL", 1, true) then
+        or recent:find("Lua 5.1 REPL", 1, true) then
       -- the link is over, or the cable board restarted
       startOver()
       return
@@ -293,9 +297,10 @@ local function update(dt)
       waited = 0
     end
     if not idle then
-      -- a prompt that went missing: a blank line asks again
+      -- a prompt that went missing: Ctrl+C drops whatever
+      -- half a line arrived and asks for a fresh prompt
       if 8 < waited and not lost then
-        send("\r")
+        send("\3")
         waited = 0
       end
       return
@@ -349,6 +354,10 @@ end
 
 compy.before_exit = function()
   music:stop()
+  -- ends the link, or the calling while the robot is away
+  if state == "linked" then
+    serial.send("\4")
+  end
 end
 
 -- ---------------------------------------------------------
