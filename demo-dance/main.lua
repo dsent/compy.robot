@@ -1,4 +1,4 @@
--- dance — a TPBot dances to music, driven by radio.
+-- demo-dance — a TPBot dances to music, driven by radio.
 --
 -- The robot's micro:bit runs tpbot-radio.lua. A second
 -- micro:bit, on the Compy's cable, calls it. This program
